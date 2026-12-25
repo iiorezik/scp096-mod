@@ -47,6 +47,7 @@ public final class Scp096Manager {
                 return d;
             });
             if (!player.isAlive()) {
+                forget(player);
                 player.removeCommandTag(HUNTED); // уже мёртв - охота окончена
                 continue;
             }
@@ -66,12 +67,12 @@ public final class Scp096Manager {
                         data.entity = null;
                     }
                     if (--data.timer <= 0) spawnHunter(player, data);
-                } else if (hunter.isChasing()
-                        && (hunter.getWorld() != player.getWorld() || hunter.squaredDistanceTo(player) > 64 * 64)) {
-                    // игрок убежал слишком далеко или ушёл в другое измерение
+                } else if (hunter.isChasing() && hunter.getWorld() != player.getWorld()) {
+                    // жертва ушла в другое измерение: он идёт следом
+                    forget(player);
                     hunter.discard();
                     PLAYERS.values().forEach(d -> { if (d.entity == hunter) d.entity = null; });
-                    spawnHunter(player, data);
+                    data.timer = 200;
                 }
                 continue;
             }
@@ -138,12 +139,37 @@ public final class Scp096Manager {
         return state.getCollisionShape(world, pos).isEmpty() && !state.getFluidState().isIn(net.minecraft.registry.tag.FluidTags.LAVA);
     }
 
+    private static final String AT = "scp096_at;";
+
+    private static void forget(ServerPlayerEntity player) {
+        player.getCommandTags().removeIf(tag -> tag.startsWith(AT));
+    }
+
+    /** Запоминает, где бежит преследователь, чтобы после перезахода он продолжил оттуда. */
+    public static void remember(ServerPlayerEntity player, Scp096Entity scp) {
+        forget(player);
+        player.addCommandTag(AT + scp.getWorld().getRegistryKey().getValue() + ";"
+                + scp.getBlockX() + ";" + scp.getBlockY() + ";" + scp.getBlockZ());
+    }
+
     private static void spawnHunter(ServerPlayerEntity player, Data data) {
         ServerWorld world = player.getServerWorld();
         double angle = world.getRandom().nextDouble() * Math.PI * 2;
+        double x = player.getX() + Math.cos(angle) * 64;
+        double y = player.getY();
+        double z = player.getZ() + Math.sin(angle) * 64;
+        String dimension = world.getRegistryKey().getValue().toString();
+        for (String tag : player.getCommandTags()) {
+            String[] p = tag.split(";");
+            if (tag.startsWith(AT) && p[1].equals(dimension)) {
+                x = Integer.parseInt(p[2]) + 0.5;
+                y = Integer.parseInt(p[3]);
+                z = Integer.parseInt(p[4]) + 0.5;
+            }
+        }
+        world.getChunk(((int) Math.floor(x)) >> 4, ((int) Math.floor(z)) >> 4);
         Scp096Entity scp = new Scp096Entity(Scp096Mod.SCP096, world);
-        scp.refreshPositionAndAngles(player.getX() + Math.cos(angle) * 28, player.getY(),
-                player.getZ() + Math.sin(angle) * 28, 0, 0);
+        scp.refreshPositionAndAngles(x, y, z, 0, 0);
         scp.startChase(player.getUuid());
         if (world.spawnEntity(scp)) data.entity = scp;
         else data.timer = 20;

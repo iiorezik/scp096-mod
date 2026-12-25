@@ -1,5 +1,6 @@
 package com.scp096mod;
 
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.UUID;
@@ -12,10 +13,12 @@ import net.minecraft.entity.data.TrackedData;
 import net.minecraft.entity.data.TrackedDataHandlerRegistry;
 import net.minecraft.entity.mob.PathAwareEntity;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
+import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.GameRules;
 import net.minecraft.world.RaycastContext;
@@ -29,6 +32,10 @@ public class Scp096Entity extends PathAwareEntity {
 
     private static final TrackedData<Integer> STATE =
             DataTracker.registerData(Scp096Entity.class, TrackedDataHandlerRegistry.INTEGER);
+
+    // билет сам пропадает через 2 секунды после того, как SCP ушёл из чанка
+    private static final ChunkTicketType<ChunkPos> TICKET =
+            ChunkTicketType.create("scp096", Comparator.comparingLong(ChunkPos::toLong), 40);
 
     private final Set<UUID> targets = new LinkedHashSet<>();
     private int stateTicks;
@@ -101,7 +108,6 @@ public class Scp096Entity extends PathAwareEntity {
                 if (stateTicks >= RISE_TICKS) setScpState(SCREAM);
             }
             case SCREAM -> {
-                faceYaw(getYaw() + 4); // кружится, держась за лицо
                 if (stateTicks >= SCREAM_TICKS) setScpState(CHASE);
             }
             case CHASE -> chase(world);
@@ -113,6 +119,8 @@ public class Scp096Entity extends PathAwareEntity {
             }
             default -> { }
         }
+
+        if (getScpState() != SIT) keepLoaded(world);
 
         // все жертвы погибли по другой причине или вышли
         if (getScpState() == RISE || getScpState() == SCREAM) {
@@ -172,10 +180,7 @@ public class Scp096Entity extends PathAwareEntity {
         setNoGravity(true);
 
         Vec3d delta = target.getPos().subtract(getPos());
-        double dist = delta.length();
-        // быстрее любого бега, а издалека ещё быстрее (элитры не спасут)
-        double speed = Math.min(3.5, Math.max(0.6, dist * 0.08));
-        Vec3d next = dist <= speed ? target.getPos() : getPos().add(delta.multiply(speed / dist));
+        Vec3d next = nextPosition(world, delta);
 
         if (world.getGameRules().getBoolean(GameRules.DO_MOB_GRIEFING)) {
             smash(world, getPos(), next);
@@ -186,15 +191,62 @@ public class Scp096Entity extends PathAwareEntity {
         if (delta.x != 0 || delta.z != 0) {
             faceYaw((float) Math.toDegrees(Math.atan2(-delta.x, delta.z)));
         }
+        if (age % 20 == 0) Scp096Manager.remember(target, this);
 
         if (squaredDistanceTo(target) < 2.2 * 2.2) {
             kill(world, target);
         }
     }
 
+    /** Бежит по земле; вода его не держит, поэтому идёт по дну. */
+    private Vec3d nextPosition(ServerWorld world, Vec3d delta) {
+        double dist = delta.length();
+        double speed = Math.min(1.5, Math.max(0.6, dist * 0.05));
+        double flat = Math.sqrt(delta.x * delta.x + delta.z * delta.z);
+
+        // вплотную: прыгает или всплывает прямо к жертве
+        if (flat < 5) {
+            return dist <= speed ? getPos().add(delta) : getPos().add(delta.multiply(speed / dist));
+        }
+
+        double x = getX() + delta.x / flat * speed;
+        double z = getZ() + delta.z / flat * speed;
+        double y = getY();
+        boolean supported = floorBelow(world, getX(), y, getZ(), 1.2) != null;
+
+        if (supported && delta.y > 1) {
+            y += Math.min(speed, delta.y * speed / flat + 0.2); // поднимается вслед за жертвой
+        } else {
+            Double floor = floorBelow(world, x, y + 1.1, z, 2.0);
+            if (floor != null) {
+                y = floor; // ступеньки и неровности
+            } else if (floorBelow(world, x, y, z, 64) != null) {
+                y -= 0.8; // падает или тонет, пока не встанет на дно
+            }
+        }
+        return new Vec3d(x, y, z);
+    }
+
+    /** Высота верха ближайшего твёрдого блока под точкой. Вода полом не считается. */
+    private Double floorBelow(ServerWorld world, double x, double y, double z, double depth) {
+        BlockPos.Mutable pos = new BlockPos.Mutable();
+        for (int by = (int) Math.floor(y - 0.01); by >= Math.floor(y - depth) && by >= world.getBottomY(); by--) {
+            pos.set((int) Math.floor(x), by, (int) Math.floor(z));
+            if (!world.getBlockState(pos).getCollisionShape(world, pos).isEmpty()) return by + 1.0;
+        }
+        return null;
+    }
+
+    /** Держит чанки вокруг себя загруженными, чтобы бежать издалека. */
+    private void keepLoaded(ServerWorld world) {
+        ChunkPos chunk = getChunkPos();
+        world.getChunkManager().addTicket(TICKET, chunk, 3, chunk);
+    }
+
     private void kill(ServerWorld world, ServerPlayerEntity target) {
         targets.remove(target.getUuid());
         target.removeCommandTag(Scp096Manager.HUNTED);
+        target.getCommandTags().removeIf(tag -> tag.startsWith("scp096_at;"));
         // genericKill пробивает броню, творческий режим и тотем бессмертия
         target.damage(world, world.getDamageSources().genericKill(), Float.MAX_VALUE);
         setScpState(ATTACK);

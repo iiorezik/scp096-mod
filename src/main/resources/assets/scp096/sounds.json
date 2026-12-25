@@ -1,0 +1,5 @@
+{
+  "cry":    { "sounds": [ { "name": "scp096:cry", "stream": true } ] },
+  "scream": { "sounds": [ { "name": "scp096:scream", "stream": true } ] },
+  "run":    { "sounds": [ { "name": "scp096:run", "stream": false } ] }
+}

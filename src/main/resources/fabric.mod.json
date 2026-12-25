@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "scp096",
+  "version": "1.0.0",
+  "name": "SCP-096",
+  "description": "Не смотри ему в лицо.",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.scp096mod.Scp096Mod"],
+    "client": ["com.scp096mod.client.Scp096Client"]
+  },
+  "depends": { "fabricloader": ">=0.16.0", "minecraft": "1.21.4", "java": ">=21", "fabric-api": "*" }
+}

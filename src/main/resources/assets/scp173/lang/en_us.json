@@ -1,0 +1,7 @@
+{
+ "entity.scp173.scp173": "SCP-173",
+ "item.scp173.scp173_spawn_egg": "SCP-173 Spawn Egg",
+ "death.attack.scp173.neck_snap": "%1$s blinked at the wrong time",
+ "item.scp173.mop": "Mop",
+ "block.scp173.puddle": "SCP-173 Puddle"
+}

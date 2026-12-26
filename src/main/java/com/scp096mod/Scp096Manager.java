@@ -4,12 +4,17 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import net.minecraft.block.BlockState;
+import net.minecraft.registry.RegistryKeys;
+import net.minecraft.registry.tag.TagKey;
+import net.minecraft.structure.StructureStart;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.BlockBox;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.util.math.random.Random;
+import net.minecraft.world.gen.structure.Structure;
 
 /** Решает, когда и где появляется SCP-096, и не даёт жертве сбежать. */
 public final class Scp096Manager {
@@ -79,6 +84,8 @@ public final class Scp096Manager {
 
             if (player.isSpectator()) continue;
 
+            if (server.getTicks() % 20 == 0 && enterLab(player, data)) continue;
+
             if (scp == null) {
                 if (--data.timer <= 0) {
                     if (!spawnSitting(player, data)) data.timer = 100;
@@ -137,6 +144,45 @@ public final class Scp096Manager {
     private static boolean isFree(ServerWorld world, BlockPos pos) {
         BlockState state = world.getBlockState(pos);
         return state.getCollisionShape(world, pos).isEmpty() && !state.getFluidState().isIn(net.minecraft.registry.tag.FluidTags.LAVA);
+    }
+
+    private static final TagKey<Structure> LABS = TagKey.of(RegistryKeys.STRUCTURE, Scp096Mod.id("labs"));
+
+    /** Игрок впервые зашёл в лабораторию: скромник появляется внутри. */
+    private static boolean enterLab(ServerPlayerEntity player, Data data) {
+        ServerWorld world = player.getServerWorld();
+        StructureStart lab = world.getStructureAccessor().getStructureContaining(player.getBlockPos(), LABS);
+        if (!lab.hasChildren()) return false;
+
+        BlockBox box = lab.getBoundingBox();
+        String visited = "scp096_lab;" + box.getMinX() + ";" + box.getMinZ();
+        if (player.getCommandTags().contains(visited)) return false;
+
+        // свободное место на полу, подальше от игрока
+        BlockPos best = null;
+        for (int x = box.getMinX() + 1; x < box.getMaxX(); x++) {
+            for (int z = box.getMinZ() + 1; z < box.getMaxZ(); z++) {
+                BlockPos pos = new BlockPos(x, box.getMinY() + 1, z);
+                if (!isFree(world, pos) || !isFree(world, pos.up())) continue;
+                if (world.getBlockState(pos.down()).getCollisionShape(world, pos.down()).isEmpty()) continue;
+                if (best == null || pos.getSquaredDistance(player.getBlockPos()) > best.getSquaredDistance(player.getBlockPos())) {
+                    best = pos;
+                }
+            }
+        }
+        if (best == null) return false;
+
+        if (data.entity != null) data.entity.discard();
+        double x = best.getX() + 0.5;
+        double z = best.getZ() + 0.5;
+        float yaw = (float) Math.toDegrees(Math.atan2(-(player.getX() - x), player.getZ() - z));
+        Scp096Entity scp = new Scp096Entity(Scp096Mod.SCP096, world);
+        scp.refreshPositionAndAngles(x, best.getY(), z, yaw, 0);
+        scp.faceYaw(yaw);
+        world.spawnEntity(scp);
+        data.entity = scp;
+        player.addCommandTag(visited);
+        return true;
     }
 
     private static final String AT = "scp096_at;";

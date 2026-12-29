@@ -4,6 +4,7 @@ import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import net.minecraft.block.BlockState;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.damage.DamageSource;
@@ -12,6 +13,7 @@ import net.minecraft.entity.data.DataTracker;
 import net.minecraft.entity.data.TrackedData;
 import net.minecraft.entity.data.TrackedDataHandlerRegistry;
 import net.minecraft.entity.mob.PathAwareEntity;
+import net.minecraft.nbt.NbtCompound;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.server.world.ServerWorld;
@@ -34,13 +36,18 @@ public class Scp096Entity extends PathAwareEntity {
             DataTracker.registerData(Scp096Entity.class, TrackedDataHandlerRegistry.INTEGER);
 
     // билет сам пропадает через 2 секунды после того, как SCP ушёл из чанка
-    private static final ChunkTicketType<ChunkPos> TICKET =
+    static final ChunkTicketType<ChunkPos> TICKET =
             ChunkTicketType.create("scp096", Comparator.comparingLong(ChunkPos::toLong), 40);
 
     private final Set<UUID> targets = new LinkedHashSet<>();
     private int stateTicks;
     /** На клиенте: возраст, в котором началось текущее состояние (для анимации). */
     public int stateStartAge;
+    int generation;
+    private Vec3d home;          // место, где он сидит
+    private float homeYaw;
+    private String homeDimension;
+    private int waitTicks;
 
     public Scp096Entity(EntityType<? extends Scp096Entity> type, World world) {
         super(type, world);
@@ -80,11 +87,6 @@ public class Scp096Entity extends PathAwareEntity {
         return targets.contains(uuid);
     }
 
-    public void startChase(UUID uuid) {
-        targets.add(uuid);
-        setScpState(CHASE);
-    }
-
     public void faceYaw(float yaw) {
         setYaw(yaw);
         setBodyYaw(yaw);
@@ -97,7 +99,12 @@ public class Scp096Entity extends PathAwareEntity {
         super.tick();
         if (!(getWorld() instanceof ServerWorld world)) return;
 
-        faceYaw(yaw);
+        Scp096State saved = Scp096State.get(world.getServer());
+        if (generation != saved.generation) { // старая копия
+            discard();
+            return;
+        }
+        if (!isLeashed()) faceYaw(yaw); // на поводке поворачивается сам
         stateTicks++;
         int state = getScpState();
 
@@ -113,19 +120,128 @@ public class Scp096Entity extends PathAwareEntity {
             case CHASE -> chase(world);
             case ATTACK -> {
                 if (stateTicks >= 25) {
-                    if (targets.isEmpty()) discard();
+                    if (targets.isEmpty()) goHome(world);
                     else setScpState(CHASE);
                 }
             }
             default -> { }
         }
 
-        if (getScpState() != SIT) keepLoaded(world);
+        if (isRemoved()) return;
 
-        // все жертвы погибли по другой причине или вышли
-        if (getScpState() == RISE || getScpState() == SCREAM) {
-            if (nearestTarget(world) == null) discard();
+        // жертва умерла по другой причине
+        targets.removeIf(uuid -> {
+            ServerPlayerEntity p = world.getServer().getPlayerManager().getPlayer(uuid);
+            return p != null && !p.isAlive();
+        });
+        state = getScpState();
+        if (state != SIT && state != ATTACK && targets.isEmpty()) {
+            goHome(world);
+            return;
         }
+
+        if (state == SIT) {
+            home = getPos();
+            homeYaw = getYaw();
+            homeDimension = world.getRegistryKey().getValue().toString();
+        } else {
+            keepLoaded(world);
+        }
+        remember(saved, world);
+    }
+
+    private void remember(Scp096State saved, ServerWorld world) {
+        boolean active = getScpState() != SIT;
+        String dimension = world.getRegistryKey().getValue().toString();
+        ChunkPos chunk = getChunkPos();
+        if (active != saved.active || !dimension.equals(saved.dimension)
+                || chunk.x != saved.chunkX || chunk.z != saved.chunkZ) {
+            saved.active = active;
+            saved.dimension = dimension;
+            saved.chunkX = chunk.x;
+            saved.chunkZ = chunk.z;
+            saved.markDirty();
+        }
+    }
+
+    /** Садится обратно на своё место. */
+    private void goHome(ServerWorld world) {
+        targets.clear();
+        setScpState(SIT);
+        noClip = false;
+        setNoGravity(false);
+        setVelocity(Vec3d.ZERO);
+        if (home == null) return;
+
+        ServerWorld destination = world;
+        for (ServerWorld other : world.getServer().getWorlds()) {
+            if (other.getRegistryKey().getValue().toString().equals(homeDimension)) destination = other;
+        }
+        destination.getChunk(((int) Math.floor(home.x)) >> 4, ((int) Math.floor(home.z)) >> 4);
+        if (destination == world) {
+            refreshPositionAndAngles(home.x, home.y, home.z, homeYaw, 0);
+            faceYaw(homeYaw);
+            remember(Scp096State.get(world.getServer()), world);
+        } else {
+            relocate(destination, home.x, home.y, home.z, homeYaw);
+        }
+    }
+
+    /** Переход в другое измерение: создаём копию там, а эту убираем. */
+    private void relocate(ServerWorld destination, double x, double y, double z, float yaw) {
+        destination.getChunk(((int) Math.floor(x)) >> 4, ((int) Math.floor(z)) >> 4);
+        NbtCompound data = new NbtCompound();
+        writeCustomDataToNbt(data);
+        Scp096State saved = Scp096State.get(destination.getServer());
+        Scp096Entity copy = new Scp096Entity(Scp096Mod.SCP096, destination);
+        copy.readCustomDataFromNbt(data);
+        copy.refreshPositionAndAngles(x, y, z, yaw, 0);
+        copy.faceYaw(yaw);
+        copy.generation = saved.generation + 1;
+        if (!destination.spawnEntity(copy)) return;
+        saved.generation = copy.generation;
+        saved.markDirty();
+        copy.remember(saved, destination);
+        discard();
+    }
+
+    @Override
+    public void writeCustomDataToNbt(NbtCompound nbt) {
+        super.writeCustomDataToNbt(nbt);
+        nbt.putInt("ScpState", getScpState());
+        nbt.putInt("ScpStateTicks", stateTicks);
+        nbt.putInt("ScpGeneration", generation);
+        nbt.putString("ScpTargets", targets.stream().map(UUID::toString).collect(Collectors.joining(",")));
+        if (home != null) {
+            nbt.putDouble("HomeX", home.x);
+            nbt.putDouble("HomeY", home.y);
+            nbt.putDouble("HomeZ", home.z);
+            nbt.putFloat("HomeYaw", homeYaw);
+            nbt.putString("HomeDimension", homeDimension);
+        }
+    }
+
+    @Override
+    public void readCustomDataFromNbt(NbtCompound nbt) {
+        super.readCustomDataFromNbt(nbt);
+        setScpState(nbt.getInt("ScpState"));
+        stateTicks = nbt.getInt("ScpStateTicks");
+        generation = nbt.getInt("ScpGeneration");
+        targets.clear();
+        for (String id : nbt.getString("ScpTargets").split(",")) {
+            if (!id.isEmpty()) targets.add(UUID.fromString(id));
+        }
+        if (nbt.contains("HomeX")) {
+            home = new Vec3d(nbt.getDouble("HomeX"), nbt.getDouble("HomeY"), nbt.getDouble("HomeZ"));
+            homeYaw = nbt.getFloat("HomeYaw");
+            homeDimension = nbt.getString("HomeDimension");
+        }
+    }
+
+    /** Поводок можно накинуть, только пока он спокойно сидит. */
+    @Override
+    public boolean canBeLeashed() {
+        return isSitting();
     }
 
     /** Кто посмотрел в лицо. */
@@ -152,8 +268,8 @@ public class Scp096Entity extends PathAwareEntity {
             if (hit.getType() != HitResult.Type.MISS) continue;
 
             targets.add(player.getUuid());
-            player.addCommandTag(Scp096Manager.HUNTED);
             if (sitting) {
+                if (isLeashed()) detachLeash();
                 setScpState(RISE);
                 return;
             }
@@ -173,9 +289,10 @@ public class Scp096Entity extends PathAwareEntity {
     private void chase(ServerWorld world) {
         ServerPlayerEntity target = nearestTarget(world);
         if (target == null) {
-            discard();
+            followToOtherDimension(world); // или ждёт, пока жертва вернётся в игру
             return;
         }
+        waitTicks = 0;
         noClip = true;
         setNoGravity(true);
 
@@ -191,10 +308,23 @@ public class Scp096Entity extends PathAwareEntity {
         if (delta.x != 0 || delta.z != 0) {
             faceYaw((float) Math.toDegrees(Math.atan2(-delta.x, delta.z)));
         }
-        if (age % 20 == 0) Scp096Manager.remember(target, this);
 
         if (squaredDistanceTo(target) < 2.2 * 2.2) {
             kill(world, target);
+        }
+    }
+
+    private void followToOtherDimension(ServerWorld world) {
+        for (UUID uuid : targets) {
+            ServerPlayerEntity p = world.getServer().getPlayerManager().getPlayer(uuid);
+            if (p == null || !p.isAlive() || p.getWorld() == world) continue;
+            if (++waitTicks >= 200) {
+                waitTicks = 0;
+                double angle = random.nextDouble() * Math.PI * 2;
+                relocate(p.getServerWorld(), p.getX() + Math.cos(angle) * 64, p.getY(),
+                        p.getZ() + Math.sin(angle) * 64, 0);
+            }
+            return;
         }
     }
 
@@ -245,8 +375,6 @@ public class Scp096Entity extends PathAwareEntity {
 
     private void kill(ServerWorld world, ServerPlayerEntity target) {
         targets.remove(target.getUuid());
-        target.removeCommandTag(Scp096Manager.HUNTED);
-        target.getCommandTags().removeIf(tag -> tag.startsWith("scp096_at;"));
         // genericKill пробивает броню, творческий режим и тотем бессмертия
         target.damage(world, world.getDamageSources().genericKill(), Float.MAX_VALUE);
         setScpState(ATTACK);

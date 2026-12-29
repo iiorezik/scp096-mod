@@ -25,7 +25,6 @@ public class Scp096Mod implements ModInitializer {
                     .dimensions(0.8f, 2.6f)
                     .maxTrackingRange(8)
                     .trackingTickInterval(1)
-                    .disableSaving()
                     .build(KEY));
 
     public static final SoundEvent CRY = sound("cry");
@@ -45,12 +44,12 @@ public class Scp096Mod implements ModInitializer {
         FabricDefaultAttributeRegistry.register(SCP096, MobEntity.createMobAttributes());
         ServerTickEvents.END_SERVER_TICK.register(Scp096Manager::tick);
         ServerLifecycleEvents.SERVER_STARTING.register(server -> Scp096Manager.reset());
-        // /scp096 - появление рядом сразу (для проверки, нужны читы)
+        // /scp096 - перенести его к себе, если потерялся (нужны читы)
         CommandRegistrationCallback.EVENT.register((dispatcher, access, env) ->
                 dispatcher.register(CommandManager.literal("scp096")
                         .requires(source -> source.hasPermissionLevel(2))
                         .executes(ctx -> {
-                            Scp096Manager.force(ctx.getSource().getPlayerOrThrow());
+                            Scp096Manager.spawnNear(ctx.getSource().getPlayerOrThrow());
                             return 1;
                         })));
     }
